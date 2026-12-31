@@ -83,6 +83,25 @@ const venice = new VeniceClient(privateKey, {
 })
 ```
 
+## Solana
+
+To use a Solana wallet, pass its 64-byte secret key instead of a `0x` key. Sign-in and `topUp()` then use Solana mainnet, and everything else works the same:
+
+```typescript
+const venice = new VeniceClient(process.env.SOLANA_SECRET_KEY!, {
+  solanaRpcUrl: 'https://your-rpc.example', // default: Solana's public server, which is rate limited
+})
+
+await venice.topUp(10)
+```
+
+- The key can be base58, as wallets export it, or the content of a `solana-keygen` file.
+- The wallet needs USDC but no SOL. Venice pays the network fee.
+- The client only pays USDC on Solana mainnet, and exactly the amount you pass.
+- One client makes one Solana top-up at a time. Another one meanwhile throws `TOP_UP_IN_PROGRESS`.
+- If Venice's answer is lost, the client sends the same signed payment again, up to 3 times. It never signs a second one in its place. If there is still no confirmation, `topUp()` throws `TOP_UP_UNCONFIRMED`, and this client makes no more Solana top-ups. Check the balance and the wallet's transactions before you pay again with a new client.
+- Node `>=20.18` is required for Solana wallets.
+
 ## Supported Helpers
 
 Core:
@@ -151,7 +170,7 @@ Any client that lets you provide a custom `fetch` can use that to send Venice re
 - `audio.speech()` returns a `Blob`.
 - `audio.transcribe()` can return JSON or text depending on `response_format`.
 - `video.generate()` polls until completion and returns the final media blob.
-- Venice spends linked DIEM-backed balance first when it exists. Otherwise, top up with USDC on Base.
+- Venice spends linked DIEM-backed balance first when it exists. Otherwise, top up with USDC on Base or Solana.
 
 ## Links
 

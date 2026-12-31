@@ -1,4 +1,4 @@
-import { Wallet } from 'ethers'
+import { Wallet, decodeBase58, encodeBase58, getBytes, toBeHex } from 'ethers'
 import { SiweMessage } from 'siwe'
 
 // =============================================================================
@@ -14,6 +14,8 @@ const SIGN_IN_EXPIRY_MS = 5 * 60 * 1000 // Venice treats SIWX payloads as short-
 const MAX_RETRIES = 3
 const RETRY_DELAY_MS = 1000
 const DEFAULT_TIMEOUT_MS = 180_000
+const SOLANA_NETWORK = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'
+const SOLANA_USDC_ADDRESS = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 
 // =============================================================================
 // Types
@@ -30,6 +32,8 @@ export interface VeniceClientOptions {
   }
   /** Request timeout in ms (default: 180000). Set 0 to disable. */
   timeoutMs?: number
+  /** Solana RPC server used to build a top-up from a Solana wallet (default: Solana's public server) */
+  solanaRpcUrl?: string
 }
 
 interface TopUpAccept {
@@ -44,6 +48,11 @@ interface TopUpAccept {
 interface TopUpRequirementsResponse {
   x402Version: number
   accepts: TopUpAccept[]
+}
+
+interface SolanaTopUpAccept extends TopUpAccept {
+  scheme: string
+  extra: { feePayer: string }
 }
 
 type SdkPaymentNetwork = 'base' | 'base-sepolia'
@@ -250,6 +259,91 @@ export interface X402TransactionsResponse {
 }
 
 // =============================================================================
+// SolanaWallet
+// =============================================================================
+
+/** Sign-in and payment signatures of a Solana wallet. */
+class SolanaWallet {
+  readonly address: string
+
+  /** @param secretKey 32 bytes of private key, then 32 bytes of public key */
+  constructor(private readonly secretKey: Uint8Array) {
+    this.address = encodeBase58(secretKey.slice(32))
+  }
+
+  /** Create the x402 sign-in-with-x proof for a Solana wallet. */
+  async signIn(domain: string, uri: string): Promise<string> {
+    const fields = {
+      domain,
+      address: this.address,
+      statement: 'Sign in to Venice AI',
+      uri,
+      version: '1',
+      nonce: crypto.randomUUID().replace(/-/g, ''),
+      issuedAt: new Date().toISOString(),
+    }
+    // The signed message carries the bare chain reference; the proof carries CAIP-2.
+    const message = [
+      `${domain} wants you to sign in with your Solana account:`,
+      fields.address,
+      '',
+      fields.statement,
+      '',
+      `URI: ${uri}`,
+      `Version: ${fields.version}`,
+      `Chain ID: ${SOLANA_NETWORK.split(':')[1]}`,
+      `Nonce: ${fields.nonce}`,
+      `Issued At: ${fields.issuedAt}`,
+    ].join('\n')
+
+    return encodeBase64Json({
+      ...fields,
+      chainId: SOLANA_NETWORK,
+      type: 'ed25519',
+      signature: encodeBase58(await this.sign(message)),
+    })
+  }
+
+  /** Sign a USDC transfer of exactly `amount` base units. Venice's fee payer signs it too and submits it. */
+  async signPayment(accept: SolanaTopUpAccept, amount: string, resource: string, rpcUrl?: string): Promise<string> {
+    const { createPaymentHeader } = await import('x402/client')
+    const { createSigner } = await import('x402/types')
+    const signer = await createSigner('solana', encodeBase58(this.secretKey))
+
+    const header = await createPaymentHeader(signer, 1, {
+      scheme: 'exact',
+      network: 'solana',
+      maxAmountRequired: amount,
+      resource: resource as `${string}://${string}`,
+      description: 'Venice x402 top-up',
+      mimeType: 'application/json',
+      payTo: accept.payTo,
+      maxTimeoutSeconds: 300,
+      asset: accept.asset,
+      extra: { feePayer: accept.extra.feePayer },
+    }, { svmConfig: { rpcUrl } })
+
+    // The x402 package wraps the transaction as x402 v1. Venice's API documents the v2 payload.
+    const { payload } = JSON.parse(Buffer.from(header, 'base64').toString('utf8'))
+    return encodeBase64Json({ x402Version: 2, accepted: { ...accept, amount }, payload })
+  }
+
+  private async sign(text: string): Promise<Uint8Array> {
+    const message = new TextEncoder().encode(text)
+    // PKCS #8 is a fixed prefix followed by the 32 bytes of an Ed25519 private key.
+    const pkcs8 = new Uint8Array([...getBytes('0x302e020100300506032b657004220420'), ...this.secretKey.slice(0, 32)])
+    const privateKey = await crypto.subtle.importKey('pkcs8', pkcs8, 'Ed25519', false, ['sign'])
+    const publicKey = await crypto.subtle.importKey('raw', new Uint8Array(this.secretKey.slice(32)), 'Ed25519', false, ['verify'])
+
+    const signature = await crypto.subtle.sign('Ed25519', privateKey, message)
+    if (!await crypto.subtle.verify('Ed25519', publicKey, signature, message)) {
+      throw new VeniceError('INVALID_PRIVATE_KEY', 'The two halves of the Solana secret key do not match')
+    }
+    return new Uint8Array(signature)
+  }
+}
+
+// =============================================================================
 // VeniceSigner
 // =============================================================================
 
@@ -258,16 +352,20 @@ export interface X402TransactionsResponse {
  * Handles SIWE message signing and payment authorization.
  */
 export class VeniceSigner {
-  private readonly wallet: Wallet
+  private readonly wallet!: Wallet // Base keys
+  private readonly solana?: SolanaWallet // Solana keys
   private readonly domain: string
   private readonly apiOrigin: string
 
+  /** @param privateKey Hex starting with 0x for Base, or a 64-byte Solana secret key in base58 or as a JSON array */
   constructor(privateKey: string, apiUrl: string = DEFAULT_API_URL) {
-    if (!privateKey || !privateKey.startsWith('0x')) {
-      throw new VeniceError('INVALID_PRIVATE_KEY', 'Private key must be a hex string starting with 0x')
+    const solanaKey = parseSolanaSecretKey(privateKey)
+    if (!solanaKey && (!privateKey || !privateKey.startsWith('0x'))) {
+      throw new VeniceError('INVALID_PRIVATE_KEY', 'Private key must be a hex string starting with 0x, or a 64-byte Solana secret key')
     }
     try {
-      this.wallet = new Wallet(privateKey)
+      if (solanaKey) this.solana = new SolanaWallet(solanaKey)
+      else this.wallet = new Wallet(privateKey)
     } catch {
       throw new VeniceError('INVALID_PRIVATE_KEY', 'Invalid private key format')
     }
@@ -276,9 +374,14 @@ export class VeniceSigner {
     this.domain = url.host
   }
 
-  /** Wallet address (checksummed) */
+  /** Wallet address (checksummed on Base, base58 on Solana) */
   get address(): string {
-    return this.wallet.address
+    return this.solana?.address ?? this.wallet.address
+  }
+
+  /** Network of the wallet, which is also where top-ups are paid. */
+  get network(): 'base' | 'solana' {
+    return this.solana ? 'solana' : 'base'
   }
 
   /** API origin used to resolve relative request URLs. */
@@ -288,6 +391,8 @@ export class VeniceSigner {
 
   /** Create a fresh X-Sign-In-With-X header for a specific resource. */
   async signIn(resourceUrl?: string): Promise<string> {
+    if (this.solana) return this.solana.signIn(this.domain, new URL(resourceUrl ?? '', this.apiOrigin).toString())
+
     const now = new Date()
     const requestUrl = resourceUrl ? new URL(resourceUrl, this.apiOrigin).toString() : this.apiOrigin
 
@@ -318,11 +423,23 @@ export class VeniceSigner {
 
   /** Create X-402-Payment header for USDC payment */
   async signPayment(requirements: SdkPaymentRequirements, x402Version: number): Promise<string> {
+    if (this.solana) throw new VeniceError('TOP_UP_ERROR', 'A Solana key cannot sign a payment on Base')
+
     const { createPaymentHeader } = await import('x402/client')
     const { createSigner } = await import('x402/types')
     const signer = await createSigner('base', this.wallet.privateKey as `0x${string}`)
 
     return createPaymentHeader(signer, x402Version, requirements)
+  }
+
+  /** Create PAYMENT-SIGNATURE header for a USDC payment on Solana. `amount` is in base units. */
+  async signSolanaPayment(accept: SolanaTopUpAccept, amount: string, rpcUrl?: string): Promise<string> {
+    if (!this.solana) throw new VeniceError('TOP_UP_ERROR', 'A Base key cannot sign a payment on Solana')
+    try {
+      return await this.solana.signPayment(accept, amount, `${this.apiOrigin}/api/v1/x402/top-up`, rpcUrl)
+    } catch (err) {
+      throw new VeniceError('TOP_UP_ERROR', 'Could not prepare the Solana payment, so nothing was paid. Check the USDC balance and the RPC server', { cause: err })
+    }
   }
 }
 
@@ -394,6 +511,8 @@ export class VeniceClient {
   public readonly video: VideoAPI
 
   private readonly autoTopUp?: VeniceClientOptions['autoTopUp']
+  private readonly solanaRpcUrl?: string
+  private solanaTopUp?: 'in progress' | 'unconfirmed'
   private readonly timeoutMs: number
   private _balance: number = 0
 
@@ -401,6 +520,7 @@ export class VeniceClient {
     this.apiUrl = options.apiUrl || DEFAULT_API_URL
     this.autoTopUp = options.autoTopUp
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    this.solanaRpcUrl = options.solanaRpcUrl
     this.signer = new VeniceSigner(privateKey, this.apiUrl)
     this.fetch = createAuthFetch(this.signer)
     this.images = new ImagesAPI(this)
@@ -591,7 +711,7 @@ export class VeniceClient {
     return data.data
   }
 
-  /** Top up balance with USDC on Base */
+  /** Top up balance with USDC on the wallet's network, Base or Solana */
   async topUp(amountUsd: number): Promise<void> {
     if (amountUsd <= 0) {
       throw new VeniceError('INVALID_AMOUNT', 'Top-up amount must be positive')
@@ -608,6 +728,8 @@ export class VeniceClient {
     }
 
     const requirements = await parseTopUpRequirements(reqResponse)
+    if (this.signer.network === 'solana') return this.topUpOnSolana(requirements, amountUsd)
+
     const paymentRequirement = selectTopUpRequirement(requirements.accepts)
     const minimumAmountUsd = parseBaseUnitsToUsd(paymentRequirement.amount)
 
@@ -648,6 +770,72 @@ export class VeniceClient {
         this._balance = parsed
       }
     }
+  }
+
+  /**
+   * Sign one Solana payment and submit it. If the outcome stays unknown, this client signs no further
+   * Solana payment, because the first one may have gone through.
+   */
+  private async topUpOnSolana(requirements: TopUpRequirementsResponse, amountUsd: number): Promise<void> {
+    if (this.solanaTopUp === 'in progress') {
+      throw new VeniceError('TOP_UP_IN_PROGRESS', 'Another top-up is in progress')
+    }
+    if (this.solanaTopUp === 'unconfirmed') {
+      throw new VeniceError('TOP_UP_UNCONFIRMED', 'An earlier top-up may have gone through. Check the balance and the wallet before paying again')
+    }
+
+    this.solanaTopUp = 'in progress'
+    try {
+      const accept = selectSolanaTopUpRequirement(requirements)
+      const amount = parseSolanaTopUpAmount(accept, amountUsd)
+      const payment = await this.signer.signSolanaPayment(accept, amount, this.solanaRpcUrl)
+      const result = await this.submitSolanaPayment(payment, amountUsd)
+      this._balance = result.data?.newBalance ?? this._balance + amountUsd
+      this.solanaTopUp = undefined
+    } catch (err) {
+      const isUnconfirmed = err instanceof VeniceError && err.code === 'TOP_UP_UNCONFIRMED'
+      this.solanaTopUp = isUnconfirmed ? 'unconfirmed' : undefined
+      throw err
+    }
+  }
+
+  /** Submit a signed payment. Without a clear answer it sends the same payment again, which Venice credits only once. */
+  private async submitSolanaPayment(payment: string, amountUsd: number): Promise<{ data?: { newBalance?: number } }> {
+    let status: number | undefined
+
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      if (attempt > 0) {
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS * Math.pow(2, attempt - 1)))
+      }
+
+      let response: Response
+      let data: Record<string, any> | null
+      try {
+        response = await fetch(`${this.apiUrl}/api/v1/x402/top-up`, {
+          method: 'POST',
+          headers: { 'PAYMENT-SIGNATURE': payment },
+          redirect: 'error',
+          signal: this.timeoutMs > 0 ? AbortSignal.timeout(this.timeoutMs) : undefined,
+        })
+        data = await safeJson(response)
+      } catch {
+        continue // the payment may have arrived
+      }
+
+      status = response.status
+      if (response.ok && data?.success === true) return data
+
+      // Only the first answer can rule out a payment. A later refusal says nothing about the first attempt.
+      const isRefused = status === 400 || status === 401 || (status === 402 && data?.error === 'SETTLEMENT_FAILED')
+      if (attempt === 0 && isRefused) {
+        throw new VeniceError('TOP_UP_FAILED', data?.message || data?.error || 'Top-up failed', { status, code: data?.error })
+      }
+    }
+
+    throw new VeniceError('TOP_UP_UNCONFIRMED', 'Venice did not confirm the top-up. It may have gone through, so check the balance and the wallet before paying again', {
+      amount: amountUsd,
+      status,
+    })
   }
 
   private async safeJson(response: Response): Promise<{ error?: string; code?: string; currentBalanceUsd?: number; suggestedTopUpUsd?: number } | null> {
@@ -1001,6 +1189,38 @@ function selectTopUpRequirement(accepts: TopUpAccept[]): TopUpAccept {
   return exactBaseUsdc ?? accepts[0]
 }
 
+/** Pick the entry for USDC on Solana mainnet, by its exact network and mint. */
+function selectSolanaTopUpRequirement({ x402Version, accepts }: TopUpRequirementsResponse): SolanaTopUpAccept {
+  const solanaUsdc = (accepts as Array<Partial<SolanaTopUpAccept>>).find(accept =>
+    accept.scheme === 'exact' &&
+    accept.network === SOLANA_NETWORK &&
+    accept.asset === SOLANA_USDC_ADDRESS &&
+    /^\d+$/.test(accept.amount ?? '') &&
+    typeof accept.extra?.feePayer === 'string',
+  )
+  if (x402Version !== 2 || !solanaUsdc) {
+    throw new VeniceError('TOP_UP_ERROR', 'Venice offered no USDC top-up on Solana')
+  }
+  return solanaUsdc as SolanaTopUpAccept
+}
+
+/** Convert the requested amount to base units. The offer can refuse it as too small, but never raise it. */
+function parseSolanaTopUpAmount(accept: SolanaTopUpAccept, amountUsd: number): string {
+  const amount = Math.round(amountUsd * Math.pow(10, USDC_DECIMALS))
+  if (!Number.isSafeInteger(amount)) {
+    throw new VeniceError('INVALID_AMOUNT', 'Top-up amount must be a number of USD')
+  }
+
+  if (amount < Number(accept.amount)) {
+    const minimumAmount = parseBaseUnitsToUsd(accept.amount)
+    throw new VeniceError('INVALID_AMOUNT', `Top-up amount must be at least $${minimumAmount.toFixed(2)}`, {
+      minimumAmount,
+      requestedAmount: amountUsd,
+    })
+  }
+  return String(amount)
+}
+
 async function parseTopUpRequirements(response: Response): Promise<TopUpRequirementsResponse> {
   const body = await safeJson(response)
   if (isTopUpRequirementsResponse(body)) return body
@@ -1033,6 +1253,24 @@ async function safeJson(response: Response): Promise<Record<string, unknown> | n
   } catch {
     return null
   }
+}
+
+/** Parse a 64-byte Solana secret key, as wallets export it (base58) or as solana-keygen writes it (JSON array). */
+function parseSolanaSecretKey(key: string): Uint8Array | undefined {
+  try {
+    if (key.startsWith('[')) {
+      const bytes = Uint8Array.from(JSON.parse(key))
+      return bytes.length === 64 ? bytes : undefined
+    }
+    const bytes = getBytes(toBeHex(decodeBase58(key), 64))
+    return encodeBase58(bytes) === key ? bytes : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function encodeBase64Json(value: unknown): string {
+  return Buffer.from(JSON.stringify(value)).toString('base64')
 }
 
 function toBlob(file: Blob | Buffer, mimeType?: string): Blob {
